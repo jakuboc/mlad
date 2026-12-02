@@ -41,6 +41,14 @@ as separate coefficient vectors.
 The `exportdata` pickle includes static arguments in call order. Use
 `d.get("staticscalars", ())` when reading both current and older exports.
 
+### Evaluator performance in 1.3.2
+
+After setup, the evaluator reads Stata's coefficient vector once per evaluation
+and reuses the equation boundaries and omitted positions. It transfers the
+gradient and Hessian back to Stata in bulk. For likelihoods with `python_lli`,
+robust inference assembles score columns in blocks of up to 65,536 rows. JAX
+still computes the full Jacobian of the individual contributions.
+
 Run the regressions in a fresh Stata session from the checkout with
 `do tests/regression.do`. Run the numerical utility checks with
 `python tests/test_util.py` using the Python interpreter configured for Stata.

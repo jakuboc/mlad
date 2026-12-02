@@ -1,8 +1,7 @@
-*! version 1.3.1 Paul Lambert, fork by Jakub Červený, 02dec2026
+*! version 1.3.2 Paul Lambert, fork by Jakub Červený, 02dec2026
 program define mlad_ll
         version 16.1
         args todo b lnf g H
-        tempname btmp gtmp Htmp
 
         if "`todo'" == "robust" {
                 GetScores
@@ -10,13 +9,17 @@ program define mlad_ll
         }
 
         if inlist("`todo'", "tidy", "discard") {
-                if "`todo'" == "tidy" & ${MLAD_exportdata} LoadFittedBetas
+                if "`todo'" == "tidy" & ${MLAD_exportdata} {
+                        python: mlad.like_fn_args[0] = read_betas(mlad, "e(b)")
+                }
                 python: tidymlad(mlad, Macro.getLocal("todo") == "tidy")
                 exit
         }
 
+        local firstcall ${MLAD_firstcall}
+
         * Expand factor terms once so Python receives the active predictors.
-        if ${MLAD_firstcall} {
+        if `firstcall' {
                 Checkfv
                 if ${MLAD_verbose} display as text "Setting up in Python"
 
@@ -32,32 +35,42 @@ program define mlad_ll
                                 global MLAD_X_eq`i' `r(varlist)'
                         }
                 }
-        }
 
-        if !${MLAD_allbetas} {
-                forvalues i = 1/${ML_n} {
-                        tempname b`i'
-                        matrix `b`i'' = `b'[1, ${ML_fp`i'}..${ML_lp`i'}]
-                        if ${MLAD_hasfv`i'} mata: reduceb()
-                }
-        }
-        else {
-                matrix `btmp' = `b'
-                if ${MLAD_hasanyfv} mata: reduceb()
-        }
-
-        * Run the optional Mata setup before passing data to the likelihood.
-        if ${MLAD_firstcall} {
-                if "$MLAD_llsetup" != "" {
-                        mata: ${MLAD_llsetup}()
+                if ${MLAD_hasanyfv} {
+                        tempname omit
+                        quietly _ms_omit_info `b'
+                        matrix `omit' = r(omit)
                 }
 
+                * Setup hooks can access the compact btmp or b1, b2, ... locals.
+                local setup_betas = "$MLAD_llsetup" != "" | ///
+                        "$MLAD_pysetupfile" != ""
+                if `setup_betas' {
+                        if ${MLAD_allbetas} {
+                                tempname btmp
+                                matrix `btmp' = `b'
+                                if ${MLAD_hasanyfv} mata: reduceb()
+                        }
+                        else {
+                                forvalues i = 1/${ML_n} {
+                                        tempname b`i'
+                                        matrix `b`i'' = `b'[1, ///
+                                                ${ML_fp`i'}..${ML_lp`i'}]
+                                        if ${MLAD_hasfv`i'} mata: reduceb()
+                                }
+                        }
+                        if "$MLAD_llsetup" != "" {
+                                mata: ${MLAD_llsetup}()
+                        }
+                }
+
+                if ${MLAD_pyoptimize} {
+                        tempname btomata
+                }
                 python: initialize_model(mlad)
                 global MLAD_firstcall 0
 
                 if ${MLAD_pyoptimize} {
-                        tempvar btomata
-                        mata: zerostob()
                         mata: _MLM1.S.params = st_matrix(st_local("btomata"))
                 }
 
@@ -67,13 +80,7 @@ program define mlad_ll
                 }
         }
 
-        python: calculate_and_store(mlad, `todo')
-
-        * Restore the omitted coefficients' positions for Stata.
-        if ${MLAD_hasanyfv} {
-                if `todo' > 0 mata: zerostog()
-                if `todo' > 1 mata: zerostoH()
-        }
+        python: calculate_and_store(mlad, `todo', `firstcall')
 
         if ${MLAD_minlike} {
                 scalar `lnf' = -`lnf'
@@ -93,28 +100,8 @@ program define Checkfv
                 if ${MLAD_hasfv`i'} global MLAD_hasanyfv 1
         }
 
-        global MLAD_gname = cond(${MLAD_hasanyfv}, "gtmp", "g")
-        global MLAD_Hname = cond(${MLAD_hasanyfv}, "Htmp", "H")
-end
-
-* Reload the fitted coefficients after ml has finished evaluating derivatives.
-program define LoadFittedBetas
-        version 16.1
-        if !${MLAD_allbetas} {
-                forvalues i = 1/`e(k_eq)' {
-                        tempname b`i'
-                        _ms_eq_info
-                        matrix `b`i'' = e(b)[1, "`r(eq`i')':"]
-                        if ${MLAD_hasfv`i'} mata: reduceb()
-                }
-        }
-        else {
-                tempname btmp
-                matrix `btmp' = e(b)
-                if ${MLAD_hasanyfv} mata: reduceb()
-        }
-
-        python: load_betas(mlad)
+        global MLAD_gname g
+        global MLAD_Hname H
 end
 
 program define GetScores, eclass
@@ -122,7 +109,7 @@ program define GetScores, eclass
         tempvar touse
         tempname omit invV
 
-        LoadFittedBetas
+        python: mlad.like_fn_args[0] = read_betas(mlad, "e(b)")
         quietly generate byte `touse' = e(sample)
         quietly _ms_omit_info e(b)
         matrix `omit' = r(omit)
@@ -219,33 +206,6 @@ void function reduceb() {
         stata("_ms_omit_info " + bname)
         omit = st_matrix("r(omit)")
         st_matrix(bname, select(b, 1 :- omit))
-}
-
-/* Restore zeros for omitted coefficients in the full parameter vector. */
-void function zerostob() {
-        stata("_ms_omit_info " + st_local("b"))
-        omit = st_matrix("r(omit)")
-        newb = J(1, strtoreal(st_global("ML_k")), 0)
-        newb[selectindex(1 :- omit)] = st_matrix(st_local("btmp"))
-        st_matrix(st_local("btomata"), newb)
-}
-
-void function zerostog() {
-        stata("_ms_omit_info " + st_local("b"))
-        omit = st_matrix("r(omit)")
-        newg = J(1, strtoreal(st_global("ML_k")), 0)
-        newg[selectindex(1 :- omit)] = st_matrix(st_local("gtmp"))
-        st_matrix(st_local("g"), newg)
-}
-
-void function zerostoH() {
-        /* zerostog() has already obtained r(omit) for this evaluation. */
-        omit = st_matrix("r(omit)")
-        Nk = strtoreal(st_global("ML_k"))
-        newH = J(Nk, Nk, 0)
-        nonzeros = selectindex(1 :- omit)
-        newH[nonzeros, nonzeros] = st_matrix(st_local("Htmp"))
-        st_matrix(st_local("H"), newH)
 }
 
 end
@@ -361,12 +321,25 @@ def initialize_model(mlad):
         # ML_N can count replications. The weight array has one entry per row.
         X.append(read_design(names, has_constant, len(weights), mlad.touse))
 
-    if mlad.allbetas:
-        params = jnp.asarray(
-            Matrix.get(Macro.getLocal("btmp"), rows=0), dtype="float64"
-        )
+    widths = [
+        int(Macro.getGlobal(f"ML_k{eq}"))
+        for eq in range(1, mlad.N_equations + 1)
+    ]
+    edges = np.cumsum([0, *widths])
+    mlad.full_width = int(edges[-1])
+    mlad.active = None
+    if Macro.getLocal("omit"):
+        omitted = np.asarray(Matrix.get(Macro.getLocal("omit"))).ravel()
+        if omitted.any():
+            mlad.active = np.flatnonzero(omitted == 0)
+            # Count active columns before each full-width equation boundary.
+            edges = np.searchsorted(mlad.active, edges)
+    mlad.equation_slices = [slice(a, b) for a, b in zip(edges, edges[1:])]
+
+    if Macro.getLocal("setup_betas") == "1":
+        params = read_setup_betas(mlad)
     else:
-        params = [[0]] * mlad.N_equations
+        params = read_betas(mlad, Macro.getLocal("b"))
     mlad.like_fn_args = [params, X, jnp.asarray(weights)]
 
     # M is the dictionary passed to likelihood and setup functions.
@@ -410,10 +383,7 @@ def initialize_model(mlad):
     else:
         mlad.staticargs = []
 
-    M["Nparameters"] = [
-        int(Macro.getGlobal(f"ML_k{eq}"))
-        for eq in range(1, mlad.N_equations + 1)
-    ]
+    M["Nparameters"] = widths
     mlad.Nparameters = M["Nparameters"]
 
     configure_derivatives(mlad, hessian_adtype)
@@ -424,6 +394,9 @@ def initialize_model(mlad):
         setup = importlib.import_module(setupfile)
         setup = importlib.reload(setup)
         setup.mlad_setup(M)
+        if not mlad.pyoptimize:
+            # Hooks may update compact Stata matrices before the first call.
+            mlad.like_fn_args[0] = read_setup_betas(mlad)
 
     if mlad.pyoptimize:
         result = minimize(
@@ -435,10 +408,8 @@ def initialize_model(mlad):
             hess=mlad.H_fn,
             options={"gtol": 1e-3, "disp": mlad.verbose},
         )
-        mlad.like_fn_args[0] = result.x[None, :]
-        Matrix.store(
-            Macro.getLocal("btmp"), jnp.array(mlad.like_fn_args[0], ndmin=2)
-        )
+        mlad.like_fn_args[0] = jnp.asarray(result.x)
+        store_vector(mlad, Macro.getLocal("btomata"), result.x)
 
 
 def configure_derivatives(mlad, hessian_adtype):
@@ -482,16 +453,22 @@ def configure_derivatives(mlad, hessian_adtype):
         mlad.H_fn = jit(mlad.H_fn, static_argnums=mlad.staticargs)
 
 
-def calculate_and_store(mlad, todo):
+def calculate_and_store(mlad, todo, first_call):
     """Evaluate the model and post the requested derivatives to Stata."""
-    load_betas(mlad)
+    if not first_call:
+        mlad.like_fn_args[0] = read_betas(mlad, Macro.getLocal("b"))
     lnf, g, H = evaluate_likelihood(mlad, todo)
 
     Scalar.setValue(Macro.getLocal("lnf"), lnf)
     if todo > 0:
-        Matrix.store(Macro.getLocal(mlad.gname), g)
+        store_vector(mlad, Macro.getLocal(mlad.gname), g)
     if todo == 2:
-        Matrix.store(Macro.getLocal(mlad.Hname), H)
+        hessian = np.asarray(H)
+        if mlad.active is not None:
+            full = np.zeros((mlad.full_width, mlad.full_width))
+            full[np.ix_(mlad.active, mlad.active)] = hessian
+            hessian = full
+        Matrix.store(Macro.getLocal(mlad.Hname), hessian.tolist())
 
 
 def evaluate_likelihood(mlad, todo):
@@ -521,17 +498,37 @@ def stack_hessian(mlad, H):
     return jnp.vstack([jnp.hstack(blocks) for blocks in H])
 
 
-def load_betas(mlad):
-    """Read the active Stata coefficients into the likelihood argument list."""
+def read_setup_betas(mlad):
+    """Read the compact Stata matrices exposed to the optional setup hooks."""
     if mlad.allbetas:
         values = Matrix.get(Macro.getLocal("btmp"), rows=0)
-        mlad.like_fn_args[0] = jnp.asarray(np.asarray(values, dtype="float64"))
-    else:
-        for i in range(mlad.N_equations):
-            values = Matrix.get(Macro.getLocal(f"b{i + 1}"), rows=0)
-            mlad.like_fn_args[0][i] = jnp.asarray(
-                np.asarray(values, dtype="float64")
-            )
+        return jnp.asarray(values, dtype="float64")
+    return [
+        jnp.asarray(
+            Matrix.get(Macro.getLocal(f"b{i + 1}"), rows=0), dtype="float64"
+        )
+        for i in range(mlad.N_equations)
+    ]
+
+
+def read_betas(mlad, name):
+    """Read one Stata row vector and apply the fitted equation layout."""
+    values = np.asarray(Matrix.get(name, rows=0), dtype="float64")
+    if mlad.active is not None:
+        values = values[mlad.active]
+    if mlad.allbetas:
+        return jnp.asarray(values)
+    return [jnp.asarray(values[part]) for part in mlad.equation_slices]
+
+
+def store_vector(mlad, name, values):
+    """Restore omitted positions when posting a row vector to Stata."""
+    row = np.asarray(values).reshape(1, -1)
+    if mlad.active is not None:
+        full = np.zeros((1, mlad.full_width))
+        full[:, mlad.active] = row
+        row = full
+    Matrix.store(name, row.tolist())
 
 
 def equation_scores(mlad):
@@ -556,6 +553,7 @@ def score_blocks(mlad, coefficients):
     """Yield fitted, weighted scores in estimation-row order."""
     _, X, weights, *_ = mlad.like_fn_args
     nobs = len(weights)
+    designs = []
     if Macro.getLocal("has_lli") == "1":
 
         def contributions(beta, *args):
@@ -578,18 +576,20 @@ def score_blocks(mlad, coefficients):
                 "at the fitted coefficients"
             )
         parts = [jac] if mlad.allbetas else jac
-        scores = np.column_stack([np.asarray(part) for part in parts])
-        expand = False
     else:
-        scores = equation_scores(mlad).T
-        expand = coefficients
-        if expand:
+        parts = [equation_scores(mlad).T]
+        if coefficients:
             designs = [np.asarray(design) for design in X[1:]]
 
     for start in range(0, nobs, 65536):
         rows = slice(start, min(start + 65536, nobs))
-        block = scores[rows]
-        if expand:
+        # Slice before moving device arrays to the host or joining equations.
+        if len(parts) == 1:
+            block = np.asarray(parts[0][rows])
+        else:
+            block = np.column_stack([np.asarray(part[rows]) for part in parts])
+
+        if designs:
             block = np.column_stack(
                 [
                     design[rows] * block[:, i, None]
@@ -712,6 +712,8 @@ def tidymlad(mlad, completed):
 
     mlad.X = None
     mlad.N_equations = None
+    mlad.active = None
+    mlad.equation_slices = None
     mlad.cluster_ids = None
     mlad.Nothervars = None
     mlad.OtherVars = None

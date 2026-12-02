@@ -167,14 +167,23 @@ program define review_gaussian
         quietly replace `lnf' = lnnormalden($ML_y1, `mu', exp(`logsig'))
 end
 
-quietly ml model lf review_gaussian (mu: z = x) (lnsigma:), ///
+* Use two score blocks with distinct residuals in the final partial block.
+preserve
+quietly expand 175
+quietly replace z = 0.2 + 0.5 * x + 0.1 * level + rnormal()
+quietly ml model lf review_gaussian (mu: z = x i.level) (lnsigma:), ///
         vce(robust) maximize
+matrix ref_b = e(b)
 matrix ref_V = e(V)
+scalar ref_ll = e(ll)
 foreach method in direct equation {
-        quietly mlad (mu: z = x) (lnsigma:), llfile(gaussian_ll) ///
+        quietly mlad (mu: z = x i.level) (lnsigma:), llfile(gaussian_ll) ///
                 othervars(z) othervarnames(y) robustok scoretype(`method')
-        mata: assert(mreldif(st_matrix("ref_V"), st_matrix("e(V)")) < 1e-6)
+        assert reldif(e(ll), ref_ll) < 1e-8
+        mata: assert(mreldif(st_matrix("ref_b"), st_matrix("e(b)")) < 1e-6)
+        mata: assert(mreldif(st_matrix("ref_V"), st_matrix("e(V)")) < 1e-9)
 }
+restore
 
 * A scalar coefficient cannot be interpreted as a vector of row predictors.
 capture quietly mlad (mu: z = x) (lnsigma:), llfile(gaussian_scalar_ll) ///
