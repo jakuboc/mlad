@@ -7,12 +7,14 @@ program define mlad
                   [                              ///
                    ADTYPE(string)                ///
                    ALLBetas                      ///   
-                   ID(varname)                   ///
+                   EXPORTDATA			 ///
+		   ID(varname)                   ///
                    INIT(string)                  ///
                    noJIT                         ///
                    LLSETup(string)               ///
                    MATrices(string)              ///
                    MATNames(string)              ///
+		   MEMDEBUG                      ///
                    MINLIKE                       ///
                    MLMETHod(string)              ///
                    OTHERvars(varlist)            ///
@@ -141,6 +143,8 @@ program define mlad
   global MLAD_minlike       = "`minlike'" != ""  
   global MLAD_pyoptimize    = "`pyoptimize'" != ""  
   global MLAD_verbose       = "`verbose'" != ""
+  global MLAD_memdebug      = "`memdebug'" != ""
+  global MLAD_exportdata    = "`exportdata'" != ""
 
   global MLAD_touse          `touse'
   global MLAD_othervars      `othervars'
