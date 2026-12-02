@@ -1,5 +1,4 @@
-*! version 1.2 2024-05-01
-
+*! version 1.3.0 Paul Lambert, fork by Jakub Červený, 02dec2026
 program define mlad
   version 16.1 
   syntax anything [fw pw iw aw] [if][in] ,       ///
@@ -56,8 +55,15 @@ program define mlad
   }
   
 
-  if "`robustok'" != "" {
-    if "`scoretype'" == "" local scoretype equation
+  if !inlist("`scoretype'", "", "equation", "direct") {
+        display as error "scoretype() must be equation or direct"
+        exit 198
+  }
+  if "`robustok'" != "" & "`scoretype'" == "" local scoretype equation
+
+  if "`weight'" == "pweight" {
+        display as error "mlad's d-type evaluators do not support pweights"
+        exit 198
   }
 
 // check python and modules
@@ -88,10 +94,11 @@ program define mlad
 // new ID variables
   if "`id'" != "" {
     tempvar tmpid
-    qui egen `tmpid' = group(`id') if `touse'
+    markout `touse' `id', strok
+    quietly egen long `tmpid' = group(`id') if `touse'
     qui replace `tmpid' = `tmpid' - 1 if `touse'
-    qui levelsof `tmpid' if `touse'
-    local Nid `r(r)'
+    quietly summarize `tmpid' if `touse', meanonly
+    local Nid = r(max) + 1
   }
   
 // matrices
@@ -162,47 +169,42 @@ program define mlad
   global MLAD_pysetupfile    `pysetup' 
   global MLAD_llsetup        `llsetup' 
   global MLAD_scoretype      `scoretype'
+  global MLAD_eqcount        0
   global MLAD_firstcall      1
 
   if "`search'" != "" local search search(`search')
   if "`init'" != "" local init init(`init')
   
-  ml model `mlmethod' mlad_ll `anything' [`weight'`exp'] if `touse', ///
-                                                     `options'       ///
-                                                     `search'        ///
-                                                     `maximize'      ///
-                                                     `init'          ///
-                                                     maximize        ///
-                                                     nopreserve    
-                                                      
-  if "`robustok'" != "" {
-    forvalues i = 1/`e(k_eq)' {
-      tempname eq`i'
-    }
-    mlad_ll robust e(b)
-  }
-                                                      
-// Tidy up
-// remove data loaded in python
-  mlad_ll tidy
+  local show = cond(c(noisily), "noisily", "quietly")
+  capture `show' ml model `mlmethod' mlad_ll `anything' [`weight'`exp'] ///
+        if `touse', `options' `search' `init' maximize nopreserve
+  local rc = _rc
 
-// drop globals  
-  foreach n in touse othervars othervarnames hasid idvar      ///
-                     hasscalars scalars scalarnames           ///
-                     hasmatrices matrices matnames            ///
-                     firstcall                                ///
-                     hasanyfv gname Hname                     ///
-                     llfile hasjit                            ///
-                     staticscalars  hessian_adtype            ///
-                     hasfv1 hasfv2 hasfv3 hasfv4              ///
-                     haspyhessian haspygradient               ///
-                     setupfile allbetas                       ///
-                     pyoptimize minlike verbose               ///
-                     llsetup stpm3_hazard_setup               ///
-                     scoretype Nid idorig                     ///
-  {
-    macro drop MLAD_`n'
+  if !`rc' & "`robustok'" != "" {
+        capture `show' mlad_ll robust e(b)
+        local rc = _rc
   }
+  if !`rc' {
+        capture `show' mlad_ll tidy
+        local rc = _rc
+  }
+  if `rc' & !${MLAD_firstcall} {
+        capture mlad_ll discard
+  }
+
+  * Clear evaluator state after both successful and failed calls.
+  forvalues i = 1/${MLAD_eqcount} {
+        macro drop MLAD_hasfv`i' MLAD_X_eq`i'
+  }
+  foreach n in touse othervars othervarnames hasid idvar idorig Nid ///
+        hasscalars scalars scalarnames hasmatrices matrices matnames ///
+        firstcall eqcount hasanyfv gname Hname llfile hasjit ///
+        staticscalars hessian_adtype haspyhessian haspygradient ///
+        pysetupfile memdebug exportdata allbetas pyoptimize minlike ///
+        verbose llsetup scoretype setupfile stpm3_hazard_setup {
+        macro drop MLAD_`n'
+  }
+  if `rc' exit `rc'
 
 end
 

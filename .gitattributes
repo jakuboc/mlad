@@ -1,1 +1,2 @@
 *.ado text eol=lf
+mladutil.py whitespace=cr-at-eol

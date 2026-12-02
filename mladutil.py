@@ -8,8 +8,40 @@ from scipy.special import roots_legendre, roots_hermitenorm, roots_hermite
 from jax.numpy.linalg import inv
 from jax import jit, vmap
 
+@jax.tree_util.register_pytree_node_class
+class _ScoreParameters:
+  def tree_flatten(self):
+    return (), None
+
+  @classmethod
+  def tree_unflatten(cls, aux_data, children):
+    return cls()
+
+  def __getitem__(self, key):
+    raise ValueError("For robustok, use mladutil.linpred for each equation or "
+                     "define python_lli returning one weighted contribution per row")
+
+
+@jax.tree_util.register_pytree_node_class
+class _ScoreDesign(list):
+  """Supply row predictors to linpred while differentiating equation scores."""
+  def __init__(self, design, predictors):
+    super().__init__(design)
+    self.predictors = predictors
+    self.parameters = _ScoreParameters()
+
+  def tree_flatten(self):
+    return (list(self), self.predictors), None
+
+  @classmethod
+  def tree_unflatten(cls, aux_data, children):
+    return cls(*children)
+
+
 ## beta to list
 def beta_tolist(beta,X):
+  if isinstance(X, _ScoreDesign):
+    return X.parameters
   Neq = len(X) - 1
   beta1 = []
   start = 0
@@ -22,7 +54,8 @@ def beta_tolist(beta,X):
 
 ## Inverse logit function
 def invlogit(z):  
-  return(1/(1+jnp.exp(-z)))
+  z = jnp.asarray(z)
+  return jax.nn.sigmoid(z.astype(jnp.result_type(z, 1.0)))
 
 ## Gauss-Legendre quadrature over a vector
 def vecquad_gl(fn,a,b,Nnodes,arglist): 
@@ -53,7 +86,7 @@ def rcsgen_beta(x,knots,beta,rmatrix=jnp.zeros(1)):
   Nobs     = x.shape[0]
   Nparams  = Nknots - 1
   kmin     = knots[0]
-  kmax     = knots[Nknots]
+  kmax     = knots[-1]
   intknots = knots[1:Nparams,None]
   lam      = (kmax - intknots)/(kmax-kmin)
   ##spline matrix
@@ -69,7 +102,7 @@ def rcsgen(x,knots,rmatrix=jnp.zeros(1)):
   Nobs     = x.shape[0]
   Nparams  = Nknots - 1
   kmin     = knots[0]
-  kmax     = knots[Nknots]
+  kmax     = knots[-1]
   intknots = knots[1:Nparams,None]
   lam      = (kmax - intknots)/(kmax-kmin)
   ##spline matrix
@@ -87,7 +120,7 @@ def drcsgen(x,knots,rmatrix=jnp.zeros(1)):
   Nobs     = x.shape[0]
   Nparams  = Nknots - 1
   kmin     = knots[0]
-  kmax     = knots[Nknots]
+  kmax     = knots[-1]
   intknots = knots[1:Nparams,None]
   lam      = (kmax - intknots)/(kmax-kmin)
   ##spline matrix
@@ -111,6 +144,8 @@ def weibdens(t,lam,gam):
 
 ## extract liner predictor  (adds offset)
 def linpred(beta,X,eq):
+  if isinstance(X, _ScoreDesign):
+    return X.predictors[eq-1, :, None]
   return(jnp.dot(X[eq], beta[eq-1])[:,None] + X[0][eq-1])  
 
 ## sum over ids
@@ -160,12 +195,12 @@ def NewtonRaphson(mlad):
 def ns_getH(knots):
   Nintk = knots.shape[1] - 8
 
-  C11 = 6/((knots[1,4]-knots[1,1])*(knots[1,4]-knots[1,2]))
-  C31 = 6/((knots[1,5]-knots[1,2])*(knots[1,4]-knots[1,2]))
+  C11 = 6/((knots[0,4]-knots[0,1])*(knots[0,4]-knots[0,2]))
+  C31 = 6/((knots[0,5]-knots[0,2])*(knots[0,4]-knots[0,2]))
   C21 = -C11 - C31  
   
-  Cp22 = 6/((knots[1,Nintk+5]-knots[1,Nintk+2])*(knots[1,Nintk+5]-knots[1,Nintk+3]))
-  Cp2 =  6/((knots[1,Nintk+6]-knots[1,Nintk+3])*(knots[1,Nintk+5]-knots[1,Nintk+3]))
+  Cp22 = 6/((knots[0,Nintk+5]-knots[0,Nintk+2])*(knots[0,Nintk+5]-knots[0,Nintk+3]))
+  Cp2 =  6/((knots[0,Nintk+6]-knots[0,Nintk+3])*(knots[0,Nintk+5]-knots[0,Nintk+3]))
   Cp12 = -Cp22 - Cp2  
   
   if Nintk==0:
@@ -197,46 +232,34 @@ def ns_getH(knots):
 
 # bs - Bsplines
 def bs(x,degree,knots,bknots,calcintercept,calcderiv):
-  fullknots = jnp.concatenate((jnp.repeat(bknots[0],degree+1),
-                               jnp.asarray(knots)*jnp.ones(1),
-                               jnp.repeat(bknots[1],degree+1)))[None,:]
-  Nintervals = fullknots.shape[1] - 1
-  Z = jnp.hstack((jnp.zeros((1,Nintervals-degree-1)),jnp.ones((1,degree+1))))
-  Nobs = x.shape[0]
-  x = x[:,None] 
-  M1 = (fullknots[1,:-1]<=x)*(x<fullknots[1,1:]) + Z*(fullknots[1,1:]==x)
-  
-  for pindex in range(degree):
-    p = pindex + 1
-    C1 = jnp.where(fullknots[1,p:-1]==fullknots[1,:-(p+1)],
-                   0,
-                   (x-fullknots[1,:-(p+1)])/(fullknots[1,p:-1]-fullknots[1,:-(p+1)]))
-    C2 = jnp.where(fullknots[1,(p+1):]==fullknots[1,1:-(p)],
-                   0,
-                   (fullknots[1,(p+1):]-x)/(fullknots[1,(p+1):] - fullknots[1,1:-(p)]))
-    splinevars = C1*M1[:,:-1] + C2*M1[:,1:]
-    if p!=degree:
-      M1 = splinevars   
-      
+  fullknots = jnp.concatenate((jnp.repeat(bknots[0], degree + 1),
+                               jnp.atleast_1d(jnp.asarray(knots)),
+                               jnp.repeat(bknots[1], degree + 1)))
+  x = x[:, None]
+  basis = ((fullknots[:-1] <= x) & (x < fullknots[1:])).astype(x.dtype)
+  # At the upper boundary use the left-hand limit of the final interval.
+  basis = basis.at[:, -(degree + 1)].set(
+      jnp.where(x[:, 0] == bknots[1], 1, basis[:, -(degree + 1)]))
+  derivative = jnp.zeros_like(basis)
+
+  for order in range(1, degree + 1):
+    left = fullknots[:-(order + 1)]
+    right = fullknots[order + 1:]
+    left_width = fullknots[order:-1] - left
+    right_width = right - fullknots[1:-order]
+    # Repeated knots contribute zero. Keep both branches finite for autodiff.
+    left_term = (basis[:, :-1] * (left_width != 0)
+                 / jnp.where(left_width == 0, 1, left_width))
+    right_term = (basis[:, 1:] * (right_width != 0)
+                  / jnp.where(right_width == 0, 1, right_width))
+    if calcderiv and order == degree:
+      derivative = order * (left_term - right_term)
+    basis = (x - left) * left_term + (right - x) * right_term
+
   if not calcintercept:
-    splinevars = splinevars[:,1:]      
-    
-  if calcderiv:
-    C1 = jnp.where(fullknots[1,degree:-1]==fullknots[1,:-(degree+1)],
-                   0,
-                   degree/(fullknots[1,degree:-1]-fullknots[1,:-(degree+1)]))
-    C2 = jnp.where(fullknots[1,(degree+1):]==fullknots[1,1:-(degree)],
-                   0,
-                   degree/(fullknots[1,(degree+1):]-fullknots[1,1:-(degree)]))
-    dsplinevars = C1*M1[:,:-1] - C2*M1[:,1:]
-    
-    if not calcintercept:
-      dsplinevars = dsplinevars[:,1:]       
-   
-  if calcderiv:
-    return(splinevars,dsplinevars)
-  else:
-    return(splinevars) 
+    basis = basis[:, 1:]
+    derivative = derivative[:, 1:]
+  return (basis, derivative) if calcderiv else basis
 
 # ns - natural splines
 def ns(x,knots,bknots,calcintercept,calcderiv):

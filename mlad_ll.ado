@@ -1,5 +1,4 @@
-*! version 1.2 2024-05-01
-*! Local equation-score transfer and direct sandwich fixes, 01dec2026
+*! version 1.3.0 Paul Lambert, fork by Jakub Červený, 02dec2026
 program define mlad_ll
   version 16.1 
   args todo b lnf g H
@@ -11,13 +10,12 @@ program define mlad_ll
     exit
   }
 
-// Call after convergence to drop data from Python  
-  if "`todo'" == "tidy" {
-	
-    python: tidymlad(mlad)
+  if inlist("`todo'", "tidy", "discard") {
+    if "`todo'" == "tidy" & ${MLAD_exportdata} LoadFittedBetas
+    python: tidymlad(mlad, Macro.getLocal("todo") == "tidy")
     exit
   }
-  
+
 // First call need to check for factor variables 
   if ${MLAD_firstcall} {
     Checkfv `b'
@@ -89,6 +87,7 @@ end
 program define Checkfv
   local b `1'
   global MLAD_hasanyfv 0
+  global MLAD_eqcount ${ML_n}
   forvalues i = 1/${ML_n} {
     tempname b`i' 
 
@@ -100,8 +99,8 @@ program define Checkfv
   global MLAD_Hname = cond(${MLAD_hasanyfv},"Htmp","H")
 end
 
-// get scores to calculate robust standard errors
-program define GetScores, eclass
+* Reload the fitted coefficients after ml has finished evaluating derivatives.
+program define LoadFittedBetas
   if (!${MLAD_allbetas}) {
     forvalues i = 1/`e(k_eq)' {
       tempname b`i'
@@ -115,26 +114,43 @@ program define GetScores, eclass
     matrix `btmp' = e(b)
     if ${MLAD_hasanyfv} mata: reduceb()    
   }
-  tempvar touse
-  gen byte `touse' = e(sample)
+  python: loadBetas(mlad)
+end
 
-  if "$MLAD_scoretype"=="equation" {
-    forvalues i = 1/`e(k_eq)' {
-      tempvar eq`i'
-      quietly generate double `eq`i'' = .
-      local eqlist `eqlist' `eq`i''
+program define GetScores, eclass
+  LoadFittedBetas
+  tempvar touse
+  quietly generate byte `touse' = e(sample)
+
+  tempname omit
+  quietly _ms_omit_info e(b)
+  matrix `omit' = r(omit)
+  local frequency = "`e(wtype)'" == "fweight"
+  python: Macro.setLocal("has_lli", str(int(callable(getattr(ll, "python_lli", None)))))
+
+  if "$MLAD_scoretype" == "equation" {
+    local k = e(k_eq)
+    if `has_lli' {
+      local k = colsof(e(b))
+      local allcons allcons
+    }
+
+    forvalues i = 1/`k' {
+      tempvar score`i'
+      quietly generate double `score`i'' = 0 if `touse'
+      local scorevars `scorevars' `score`i''
     }
     python: scores_to_stata_equation(mlad)
+
+    if `frequency' local fw "[fw`e(wexp)']"
     if ${MLAD_hasid} local cluster cluster(${MLAD_idvar})
-    _robust `eqlist', `cluster'
+    _robust `scorevars' if `touse' `fw', `cluster' `allcons'
     if ${MLAD_hasid} ereturn local clustvar ${MLAD_idorig}
   }
-  else if "$MLAD_scoretype"=="direct" {
-    tempname Vmodel Vdirect omit
+  else {
+    tempname Vmodel Vdirect
     matrix `Vmodel' = e(V)
     matrix `Vdirect' = e(V)
-    quietly _ms_omit_info e(b)
-    matrix `omit' = r(omit)
     python: scores_to_stata_direct(mlad)
 
     ereturn repost V = `Vdirect'
@@ -147,6 +163,12 @@ program define GetScores, eclass
     }
     else ereturn local vce robust
   }
+
+  * Recompute the rank and model test using the posted sandwich covariance.
+  tempname invV
+  matrix `invV' = syminv(e(V))
+  ereturn scalar rank = colsof(`invV') - diag0cnt(`invV')
+  _prefix_model_test, minimum
 end
 
 program define mlad_add_bn, rclass
@@ -244,11 +266,12 @@ from sfi import Data, Macro, Scalar, Matrix, Missing
 import numpy as np
 import jax.numpy as jnp 
 from jax import grad, jit, jacrev, jacfwd, hessian, vmap
-from jaxopt import ScipyMinimize, BFGS, LBFGS, GradientDescent
 from jax.numpy.linalg import inv
 from scipy.optimize import minimize
 import mladutil as mu
+import os
 import pickle
+import tempfile
 
 # Memory debug
 def print_memory():
@@ -276,11 +299,24 @@ class mlad:
 ###############################
 ### Load initial infomation ###
 ###############################
+def read_design(names, hascons, nobs, sample):
+  """Transfer predictors in sample order, bounding temporary Python lists."""
+  design = np.empty((nobs, len(names) + int(hascons)))
+  cols_per_read = max(1, 1_000_000 // nobs)
+  for start in range(0, len(names), cols_per_read):
+    cols = names[start:start + cols_per_read]
+    values = Data.get(cols, selectvar=sample, missingval=np.nan)
+    design[:, start:start + len(cols)] = np.asarray(values).reshape(nobs, len(cols))
+    del values
+  if hascons:
+    design[:, -1] = 1
+  return jnp.asarray(design)
+
+
 def GetInfo(mlad):
   ## General information
   mlad.N_equations   = int(Macro.getGlobal("ML_n"))
 
-  Nobs               = int(float(Macro.getGlobal("ML_N")))
   mlad.hasjit        = int(Macro.getGlobal("MLAD_hasjit"))
   mlad.touse         = Macro.getGlobal("ML_sample")
   mlad.hasscalars    = int(Macro.getGlobal("MLAD_hasscalars"))
@@ -322,34 +358,25 @@ def GetInfo(mlad):
     if(hasfv[i]): varnames.append(Macro.getGlobal("MLAD_X_eq"+str(i+1)).split()) 
     else: varnames.append(Macro.getGlobal("ML_x"+str(i+1)).split()) 
 
-  X = [0]*(mlad.N_equations+1)
-  X[0] = []
+  weights = np.asarray(Data.get(Macro.getGlobal("ML_w"), selectvar=mlad.touse,
+                                missingval=np.nan), dtype=np.float64).reshape(-1, 1)
+  X = [[]]
+  for i, names in enumerate(varnames):
+    if hasoffset[i]:
+      offset = Data.get(Macro.getGlobal("ML_xo" + str(i+1)),
+                        selectvar=mlad.touse, missingval=np.nan)
+      X[0].append(jnp.asarray(offset).reshape(-1, 1))
+    else:
+      X[0].append(0)
 
-  for i in range(mlad.N_equations):
-    if hasoffset[i]: X[0].append(jnp.asarray(np.asarray(Data.get(Macro.getGlobal("ML_xo"+str(i+1)),selectvar=mlad.touse,missingval=jnp.nan)))[:,None])
-    else: X[0].append(0)
+    # ML_N can count replications. The weight array has one entry per row.
+    X.append(read_design(names, hascons[i], len(weights), mlad.touse))
 
-    if(len(varnames[i])>0 or not hascons[i]):
-      for v in range(len(varnames[i])):
-        if v==0: X[i+1] = jnp.asarray(np.asarray([Data.get(varnames[i][v],selectvar=mlad.touse,missingval=jnp.nan)]))
-        else: X[i+1] = jnp.vstack((X[i+1],jnp.asarray(np.asarray(Data.get(varnames[i][v],selectvar=mlad.touse,missingval=jnp.nan)))))
-      if hascons[i]: X[i+1] = jnp.vstack((X[i+1],jnp.ones((1,X[i+1].shape[1]))))
-    else: X[i+1] =  jnp.ones((1,Nobs))
-    X[i+1] = X[i+1].T
-
-
-  ## function arguments (beta,X, wt, M, staticscalars]
-  mlad.like_fn_args = []
   if mlad.allbetas:
-    mlad.like_fn_args.append(jnp.asarray(np.asarray(Matrix.get(Macro.getLocal("btmp"),rows=0),dtype="float64")))
+    params = jnp.asarray(Matrix.get(Macro.getLocal("btmp"), rows=0), dtype="float64")
   else:
-    mlad.like_fn_args = [[[0]]*mlad.N_equations]
-  mlad.like_fn_args.append(X)
-
-  X = None
-  
-  ## weights
-  mlad.like_fn_args.append(jnp.asarray(np.asarray(Data.get(Macro.getGlobal("ML_w"),selectvar=mlad.touse,missingval=jnp.nan)))[:,None])
+    params = [[0]] * mlad.N_equations
+  mlad.like_fn_args = [params, X, jnp.asarray(weights)]
 
   ## Additional variables
   mlad.OtherVars = Macro.getGlobal("MLAD_othervars").split()
@@ -501,80 +528,106 @@ def loadBetas(mlad):
 ### Scores to Stata - equation level derivatives       ###
 ##########################################################
 def equation_scores(mlad):
-  """Differentiate the fitted likelihood with respect to each row's predictors."""
-  loadBetas(mlad)
+  """Differentiate the scalar objective with respect to the linear predictors."""
   params, X, *other = mlad.like_fn_args
   beta = mu.beta_tolist(params, X) if mlad.allbetas else params
-  # The evaluator adds X[0]'s offsets, so pass the unoffset predictors here.
-  predictors = jnp.stack([design @ coef for design, coef in zip(X[1:], beta)])
-  unit_design = [X[0]] + [1] * mlad.N_equations
-  differentiate = grad(ll.python_ll)
+  predictors = jnp.stack([mu.linpred(beta, X, i + 1)[:, 0]
+                          for i in range(mlad.N_equations)])
+
+  def objective(eta, X, *args):
+    design = mu._ScoreDesign(X, eta)
+    return ll.python_ll(design.parameters, design, *args)
+
+  derivative = grad(objective)
   if mlad.hasjit:
-    differentiate = jit(differentiate, static_argnums=mlad.staticargs)
-  return np.asarray(differentiate(predictors, unit_design, *other))
+    derivative = jit(derivative, static_argnums=tuple(mlad.staticargs))
+  return np.asarray(derivative(predictors, X, *other))
+
+
+def score_blocks(mlad, coefficients):
+  """Yield fitted, weighted scores in estimation-row order."""
+  _, X, weights, *_ = mlad.like_fn_args
+  nobs = len(weights)
+  if Macro.getLocal("has_lli") == "1":
+    def contributions(beta, *args):
+      values = jnp.asarray(ll.python_lli(beta, *args))
+      if values.shape not in ((nobs,), (nobs, 1)):
+        raise ValueError("python_lli must return one contribution per estimation row")
+      return values.reshape(nobs), jnp.sum(values)
+
+    # Forward mode seeds coefficients, avoiding an N-by-N observation Jacobian.
+    derivative = jacfwd(contributions, has_aux=True)
+    if mlad.hasjit:
+      derivative = jit(derivative, static_argnums=tuple(mlad.staticargs))
+    jac, total = derivative(*mlad.like_fn_args)
+    fitted = mlad.python_ll(*mlad.like_fn_args)
+    if not np.isclose(total, fitted, rtol=1e-8, atol=1e-8):
+      raise ValueError("The sum of python_lli must equal python_ll at the fitted coefficients")
+    parts = [jac] if mlad.allbetas else jac
+    scores = np.column_stack([np.asarray(part) for part in parts])
+    expand = False
+  else:
+    scores = equation_scores(mlad).T
+    expand = coefficients
+    if expand:
+      designs = [np.asarray(design) for design in X[1:]]
+
+  for start in range(0, nobs, 65536):
+    rows = slice(start, min(start + 65536, nobs))
+    block = scores[rows]
+    if expand:
+      block = np.column_stack([design[rows] * block[:, i, None]
+                               for i, design in enumerate(designs)])
+    if not np.all(np.isfinite(block) & (block < Missing.getValue())):
+      raise ValueError("Nonfinite scores in the estimation sample")
+    yield rows, block
 
 
 def scores_to_stata_equation(mlad):
-  scores = equation_scores(mlad)
-  targets = [Macro.getLocal("eq" + str(i + 1)) for i in range(mlad.N_equations)]
-  nobs = scores.shape[1]
-  rows = None
-  if nobs != Data.getObsTotal():
-    rows = np.flatnonzero(Data.get(Macro.getLocal("touse")))
-    if len(rows) != nobs:
-      raise ValueError("Equation scores do not match the estimation sample")
+  targets = Macro.getLocal("scorevars").split()
+  if Macro.getLocal("has_lli") == "1":
+    omitted = np.asarray(Matrix.get(Macro.getLocal("omit"))).ravel()
+    targets = [name for name, omit in zip(targets, omitted) if not omit]
+  weights = np.asarray(mlad.like_fn_args[2])
+  obs = None
+  if len(weights) != Data.getObsTotal():
+    obs = np.flatnonzero(Data.get(Macro.getLocal("touse")))
+    if len(obs) != len(weights):
+      raise ValueError("Scores do not match the estimation sample")
 
-  # Bound the nested Python lists that the Stata Function Interface builds.
-  # The destination variables start at Stata system missing.
-  missing = Missing.getValue()
-  for start in range(0, nobs, 65536):
-    stop = min(start + 65536, nobs)
-    block = scores[:, start:stop].T
-    present = np.any(block != missing, axis=1)
-    if present.any():
-      obs = np.arange(start, stop) if rows is None else rows[start:stop]
-      Data.store(targets, obs[present].tolist(), block[present].tolist())
+  for rows, block in score_blocks(mlad, coefficients=False):
+    if Macro.getLocal("frequency") == "1":
+      # _robust applies fweights to unweighted scores.
+      block = block / weights[rows]
+    indices = range(rows.start, rows.stop) if obs is None else obs[rows].tolist()
+    Data.store(targets, indices, block.tolist())
 
-##########################################################
-### Scores to Stata - direct calculation               ###
-##########################################################
+
 def scores_to_stata_direct(mlad):
-  # The chain rule gives each coefficient score as its equation score
-  # times its regressor. Work in blocks to bound the rows-by-slopes matrix.
-  scores = equation_scores(mlad)
-  designs = [np.asarray(X) for X in mlad.like_fn_args[1][1:]]
-  used = np.all(np.isfinite(scores) & (scores < Missing.getValue()), axis=0)
+  weights = np.asarray(mlad.like_fn_args[2]).ravel()
   active = np.flatnonzero(np.asarray(Matrix.get(Macro.getLocal("omit"))).ravel() == 0)
   vname = Macro.getLocal("Vdirect")
   full = np.asarray(Matrix.get(vname))
   bread = full[np.ix_(active, active)]
   meat = np.zeros_like(bread)
-
+  frequency = Macro.getLocal("frequency") == "1"
   if mlad.hasid:
-    ids = np.asarray(mlad.cluster_ids)
-    used &= ids >= 0
-    counts = np.bincount(ids[used])
-    units = np.count_nonzero(counts)
-    totals = np.zeros((len(counts), len(active)))
+    clusters, ids = np.unique(np.asarray(mlad.cluster_ids), return_inverse=True)
+    units = len(clusters)
+    totals = np.zeros((units, len(active)))
   else:
-    units = np.count_nonzero(used)
-  if units == 0:
-    raise ValueError("No observations contribute to the robust covariance")
+    units = weights.sum() if frequency else len(weights)
 
-  for start in range(0, scores.shape[1], 65536):
-    stop = min(start + 65536, scores.shape[1])
-    rows = start + np.flatnonzero(used[start:stop])
-    if not len(rows):
-      continue
-    block = np.column_stack([X[rows] * scores[i, rows, None]
-                             for i, X in enumerate(designs)])
+  for rows, block in score_blocks(mlad, coefficients=True):
     if mlad.hasid:
       np.add.at(totals, ids[rows], block)
     else:
+      if frequency:
+        # The likelihood score already contains f. Replication needs f*s*s'.
+        block = block / np.sqrt(weights[rows, None])
       meat += block.T @ block
 
   if mlad.hasid:
-    # Each cluster, including a singleton, contributes one outer product.
     meat = totals.T @ totals
     Macro.setLocal("score_clusters", str(units))
   # Stata returns zero covariance when there is only one sampling unit.
@@ -590,32 +643,41 @@ def jax_to_numpy(obj):
       return np.array(obj)
   elif isinstance(obj, dict):
       return {k: jax_to_numpy(v) for k, v in obj.items()}
+  elif isinstance(obj, tuple):
+    return tuple(jax_to_numpy(item) for item in obj)
   elif isinstance(obj, list):
       return [jax_to_numpy(item) for item in obj]
   else:
       return obj
 
-def exportdata(*args):
+def exportdata(mlad):
   export_data = {
       'beta': mlad.like_fn_args[0],
       'X': mlad.like_fn_args[1],
       'wt': mlad.like_fn_args[2],
       'M': mlad.like_fn_args[3],
+      'staticscalars': tuple(mlad.like_fn_args[4:]),
   }
   export_data_np = jax_to_numpy(export_data)
 
-  # Save to pickle
-  with open('mlad_data.pkl', 'wb') as f:
-    pickle.dump(export_data_np, f)
+  # Replace the previous export only after serialization succeeds.
+  stream = tempfile.NamedTemporaryFile(dir=".", delete=False)
+  try:
+    with stream:
+      pickle.dump(export_data_np, stream)
+    os.replace(stream.name, "mlad_data.pkl")
+  finally:
+    if os.path.exists(stream.name):
+      os.unlink(stream.name)
 
   print("Data exported to mlad_data.pkl")
 
 ##########################################################
 ### delete stuff                                       ###
 ##########################################################
-def tidymlad(mlad):
-  if(mlad.exportdata): 
-    exportdata()
+def tidymlad(mlad, completed):
+  if completed and mlad.exportdata:
+    exportdata(mlad)
 
   mlad.X            = None
   mlad.N_equations  = None

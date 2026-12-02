@@ -3,7 +3,7 @@ d mlad — maximum likelihood estimation with JAX
 d
 d Personal fork of Paul Lambert's SSC package (release 1.2, 02may2024).
 d Fork maintainer: Jakub Červený
-d Requires: Stata 16.1 or later with Python, JAX, NumPy, SciPy and jaxopt
+d Requires: Stata 16.1 or later with Python, JAX, NumPy and SciPy
 d Distribution-Date: 20261202
 f mlad.ado
 f mlad_ll.ado

@@ -4,7 +4,7 @@
 
 ## Install from a local checkout
 
-Use Stata 16.1 or later with a configured Python interpreter. The evaluator imports JAX, NumPy, SciPy and jaxopt. CPU memory reporting with `memdebug` also uses psutil. Run `python query` in Stata to see which interpreter it uses.
+Use Stata 16.1 or later with a configured Python interpreter. The evaluator imports JAX, NumPy and SciPy. CPU memory reporting with `memdebug` also uses psutil. Run `python query` in Stata to see which interpreter it uses.
 
 From the repository directory, run the following in Stata. This installs the files into Stata’s configured ado directory. Repeat the installation after editing the checkout, then start a fresh Stata session to load the updated ado and Python code.
 
@@ -18,6 +18,28 @@ help mlad
 ## Changes since SSC 1.2
 
 The `ssc-20240502` tag records the SSC distribution dated 2 May 2024. The next commit imports the two modified ado-files from the local Stata installation. It adds memory reporting (`memdebug`), exports the fitted model inputs to `mlad_data.pkl` in the current directory (`exportdata`), and changes the equation-score transfer and direct sandwich covariance calculation used by `robustok`.
+
+### Robust inference in 1.3.0
+
+Both score methods support clustered inference and frequency weights. Observations
+with missing cluster IDs are excluded from the fit, and the reported Wald test
+uses the final covariance matrix. Probability weights are rejected during option
+validation.
+
+For models that use `mladutil.linpred` for every equation, the scalar
+`python_ll` is sufficient. If the likelihood accesses coefficients directly
+or constructs its own predictors, expose the individual weighted contributions
+as `python_lli` and define `python_ll` as their sum. Both functions take the
+same arguments, including any static scalars. Each row of `python_lli` must
+correspond to one estimation observation. This works with `allbetas` as well
+as separate coefficient vectors.
+
+The `exportdata` pickle includes static arguments in call order. Use
+`d.get("staticscalars", ())` when reading both current and older exports.
+
+Run the regressions in a fresh Stata session from the checkout with
+`do tests/regression.do`. Run the numerical utility checks with
+`python tests/test_util.py` using the Python interpreter configured for Stata.
 
 To review the estimator changes since SSC, run this in the checkout.
 

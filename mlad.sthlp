@@ -1,5 +1,5 @@
 {smcl}
-{*      *! version 1.0 2021-02-06}{...}
+{*      *! version 1.3.0 2026-12-02}{...}
 {vieweralsosee "ml" "help ml"}{...}
 {vieweralsosee "python" "help python"}{...}
 {vieweralsosee "mlad utility functions" "help mlad_utility"}{...}
@@ -28,6 +28,8 @@ llfile(filename)
 {synoptline}
 {synopt :{opt adtype(adtype)}}type of automatic differentiation to calculate hessian{p_end}
 {synopt :{opt allbetas}}combine betas from each equation when sending to Python{p_end}
+{synopt :{opt exportdata}}save the fitted likelihood inputs in mlad_data.pkl{p_end}
+{synopt :{opt memdebug}}report memory usage during fitting{p_end}
 {synopt :{opt id(varname)}}name of id variable to pass to Python{p_end}
 {synopt :{opt init(init)}}set initial values{p_end}
 {synopt :{opt llfile(filename)}}filename of Python likelihood file{p_end}
@@ -204,10 +206,32 @@ If not specified these will default to the same names in the {cmd:scalars} optio
 However, these will often be ugly,   tempory names and so it useful to give them more meaningful names.
 
 {phang}
-{opt scoretype(name)} give the methods to derive scores when obtaining robust standard errors.
-The default is {cmd:equation} which means that equation level derivatives are obtained in Python
-usingh automatic differentiation and then passed to Stata's {cmd:_robust} command. 
-The alternative option is {cmd:direct} which does all calculation in Python.
+{opt scoretype(name)} selects the sandwich calculation after {cmd:robustok}.
+The default, {cmd:equation}, passes scores to Stata's {cmd:_robust}.
+{cmd:direct} accumulates the score cross-products in Python. Both methods
+aggregate scores within {cmd:id()} when specified and treat unclustered
+frequency weights as repeated observations. Rows with missing IDs are excluded
+from the fit. Probability weights are unsupported by the d-type evaluators.
+
+{pstd}
+For likelihoods expressed through {cmd:mladutil.linpred}, {cmd:mlad} can
+differentiate the scalar {cmd:python_ll} with respect to the row predictors.
+For a likelihood that evaluates coefficients directly, supply a function named
+{cmd:python_lli(beta, X, wt, M, ...)} with the same arguments as {cmd:python_ll}.
+Return one weighted contribution per estimation row as an N-vector or an
+N-by-1 column. Their sum must equal {cmd:python_ll}. With this function,
+both methods differentiate the contributions with respect to the original
+coefficient vector or list of equation vectors. Include the weights exactly
+once when defining a weighted likelihood.
+
+{phang}
+{opt exportdata} writes {cmd:mlad_data.pkl} in the current directory after the
+fit. It contains {cmd:beta}, {cmd:X}, {cmd:wt}, {cmd:M}, and an ordered tuple
+{cmd:staticscalars}. To replay the fit in Python, call
+{cmd:python_ll(d["beta"], d["X"], d["wt"], d["M"], *d["staticscalars"])}.
+
+{phang}
+{opt memdebug} reports process memory on CPU using psutil, or device memory on GPU.
 
 {phang}
 {opt search(search option)} gives the search option to be paseed to {cmd:ml}. See {help ml##ml_noninteract_descript}
