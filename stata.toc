@@ -1,0 +1,3 @@
+v 3
+d Stata packages maintained by Jakub Červený
+p mlad Maximum likelihood estimation with JAX
