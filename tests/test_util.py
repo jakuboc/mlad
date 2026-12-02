@@ -1,6 +1,7 @@
 from pathlib import Path
 import sys
 import unittest
+import warnings
 
 import jax
 import jax.numpy as jnp
@@ -12,6 +13,17 @@ import mladutil as mu
 
 
 class UtilityTests(unittest.TestCase):
+    def test_covariance_product(self):
+        diagonal = np.arange(1., 33.)
+        factor = np.diag(diagonal)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            np.testing.assert_array_equal(mu._covariance_product(factor, factor),
+                                          np.diag(diagonal**2))
+            huge = np.array([[1e200]])
+            with self.assertRaisesRegex(FloatingPointError, "sandwich covariance"):
+                mu._covariance_product(huge, huge)
+
     def test_inverse_logit_derivatives(self):
         for x in (-1000., -400., -5., 0., 5., 1000.):
             self.assertEqual(jax.grad(mu.invlogit)(x), jax.grad(jax.nn.sigmoid)(x))

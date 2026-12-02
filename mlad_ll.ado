@@ -1,4 +1,4 @@
-*! version 1.3.0 Paul Lambert, fork by Jakub Červený, 02dec2026
+*! version 1.3.1 Paul Lambert, fork by Jakub Červený, 02dec2026
 program define mlad_ll
   version 16.1 
   args todo b lnf g H
@@ -609,6 +609,8 @@ def scores_to_stata_direct(mlad):
   vname = Macro.getLocal("Vdirect")
   full = np.asarray(Matrix.get(vname))
   bread = full[np.ix_(active, active)]
+  if not np.all(np.isfinite(bread) & (bread < Missing.getValue())):
+    raise ValueError("Missing or nonfinite model-based covariance")
   meat = np.zeros_like(bread)
   frequency = Macro.getLocal("frequency") == "1"
   if mlad.hasid:
@@ -625,16 +627,20 @@ def scores_to_stata_direct(mlad):
       if frequency:
         # The likelihood score already contains f. Replication needs f*s*s'.
         block = block / np.sqrt(weights[rows, None])
-      meat += block.T @ block
+      meat += mu._covariance_product(block.T, block)
 
   if mlad.hasid:
-    meat = totals.T @ totals
+    meat = mu._covariance_product(totals.T, totals)
     Macro.setLocal("score_clusters", str(units))
   # Stata returns zero covariance when there is only one sampling unit.
   correction = units / (units - 1) if units > 1 else 0.0
-  covariance = (bread @ meat @ bread.T) * correction
+  left = mu._covariance_product(bread, meat)
+  covariance = mu._covariance_product(left, bread.T)
+  covariance = (0.5 * covariance + 0.5 * covariance.T) * correction
+  if not np.all(np.isfinite(covariance) & (covariance < Missing.getValue())):
+    raise FloatingPointError("Robust covariance exceeds the Stata double range")
   full.fill(0)
-  full[np.ix_(active, active)] = (covariance + covariance.T) / 2
+  full[np.ix_(active, active)] = covariance
   Matrix.store(vname, full.tolist())
 
 def jax_to_numpy(obj):

@@ -1,4 +1,4 @@
-*! version 1.3.0 Paul Lambert, fork by Jakub Červený, 02dec2026
+*! version 1.3.1 Paul Lambert, fork by Jakub Červený, 02dec2026
 program define mlad
   version 16.1 
   syntax anything [fw pw iw aw] [if][in] ,       ///

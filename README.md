@@ -26,6 +26,10 @@ with missing cluster IDs are excluded from the fit, and the reported Wald test
 uses the final covariance matrix. Probability weights are rejected during option
 validation.
 
+As of 1.3.1, the direct sandwich estimator recomputes a matrix product
+without BLAS if NumPy signals a floating-point exception. This handles
+spurious warnings from Apple Accelerate. A nonfinite result stops estimation.
+
 For models that use `mladutil.linpred` for every equation, the scalar
 `python_ll` is sufficient. If the likelihood accesses coefficients directly
 or constructs its own predictors, expose the individual weighted contributions

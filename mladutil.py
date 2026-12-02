@@ -1,3 +1,4 @@
+import numpy as np
 import jax
 jax.config.update("jax_enable_x64", True)
 
@@ -7,6 +8,19 @@ import jax.lax as lax
 from scipy.special import roots_legendre, roots_hermitenorm, roots_hermite
 from jax.numpy.linalg import inv
 from jax import jit, vmap
+
+def _covariance_product(left, right):
+  """Multiply sandwich factors, checking the result before it reaches Stata."""
+  try:
+    with np.errstate(divide="raise", over="raise", invalid="raise"):
+      product = left @ right
+  except FloatingPointError:
+    # Accelerate can flag valid float64 products. Recompute without BLAS.
+    product = np.einsum("ik,kj->ij", left, right, optimize=False)
+  if not np.isfinite(product).all():
+    raise FloatingPointError("Nonfinite matrix product in the sandwich covariance")
+  return product
+
 
 @jax.tree_util.register_pytree_node_class
 class _ScoreParameters:
