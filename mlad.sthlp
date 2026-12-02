@@ -1,5 +1,5 @@
 {smcl}
-{*      *! version 1.3.2 2026-12-02}{...}
+{*      *! version 1.3.3 2026-12-02}{...}
 {vieweralsosee "ml" "help ml"}{...}
 {vieweralsosee "python" "help python"}{...}
 {vieweralsosee "mlad utility functions" "help mlad_utility"}{...}
@@ -183,11 +183,15 @@ I have found few situations where this option leads to speed improvements.
 
 {phang}
 {opt pyhessian} Python Hessian function is supplied in {it: llfile}. 
-This means that automatic differentiation will not be used to calculate the Hessian matrix.
+The supplied function may itself use JAX automatic differentiation.
 The function must be named {cmd:python_hessian} with the same options as the log likelihood function.
 
 {phang}
 {opt pysetup(filename)} Python file to execute prior to estimation.
+The module defines {cmd:mlad_setup(M)}. Since version 1.3.3, it can also define
+{cmd:mlad_setup_design(M, X)}. The second hook runs immediately after the first
+and can add arrays to {cmd:M} using the actual estimation sample and expanded
+equation designs. Treat {cmd:X} as read-only.
 
 {phang}
 {opt robustok} Will calculate robust stand errors. 

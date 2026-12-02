@@ -198,7 +198,8 @@ cd "`exportdir'"
 scalar multiplier = 7
 scalar divisor = 3
 quietly mlad (q: = x), llfile(static_logit_ll) othervars(y) ///
-        staticscalars(multiplier divisor) mlmethod(d0) exportdata
+        pysetup(static_logit_ll) staticscalars(multiplier divisor) ///
+        mlmethod(d0) exportdata
 scalar fitted_ll = e(ll)
 matrix fitted_b = e(b)
 
@@ -212,6 +213,7 @@ from static_logit_ll import python_ll
 with open("mlad_data.pkl", "rb") as stream:
     data = pickle.load(stream)
 assert data["staticscalars"] == (7, 3)
+assert (data["M"]["first_design"] == data["X"][1]).all()
 assert list(data["beta"][0]) == Matrix.get("fitted_b")[0]
 value = python_ll(
     data["beta"], data["X"], data["wt"], data["M"], *data["staticscalars"]

@@ -49,6 +49,10 @@ gradient and Hessian back to Stata in bulk. For likelihoods with `python_lli`,
 robust inference assembles score columns in blocks of up to 65,536 rows. JAX
 still computes the full Jacobian of the individual contributions.
 
+Version 1.3.3 lets a Python setup module define `mlad_setup_design(M, X)`.
+It runs after `mlad_setup(M)` and can prepare likelihood data using the
+expanded equation designs for the estimation sample.
+
 Run the regressions in a fresh Stata session from the checkout with
 `do tests/regression.do`. Run the numerical utility checks with
 `python tests/test_util.py` using the Python interpreter configured for Stata.

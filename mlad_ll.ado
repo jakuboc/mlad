@@ -1,4 +1,4 @@
-*! version 1.3.2 Paul Lambert, fork by Jakub Červený, 02dec2026
+*! version 1.3.3 Paul Lambert, fork by Jakub Červený, 02dec2026
 program define mlad_ll
         version 16.1
         args todo b lnf g H
@@ -394,6 +394,9 @@ def initialize_model(mlad):
         setup = importlib.import_module(setupfile)
         setup = importlib.reload(setup)
         setup.mlad_setup(M)
+        design_setup = getattr(setup, "mlad_setup_design", None)
+        if design_setup is not None:
+            design_setup(M, X)
         if not mlad.pyoptimize:
             # Hooks may update compact Stata matrices before the first call.
             mlad.like_fn_args[0] = read_setup_betas(mlad)
