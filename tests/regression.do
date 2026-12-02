@@ -6,18 +6,27 @@ set more off
 local root "`c(pwd)'"
 confirm file "`root'/mlad.ado"
 adopath ++ "`root'"
-python: import os, sys
-python: from sfi import Macro, Matrix, Scalar
-python: sys.path[:0] = [Macro.getLocal("root"), os.path.join(Macro.getLocal("root"), "tests")]
-python: import mladutil
-python: assert os.path.samefile(mladutil.__file__, os.path.join(Macro.getLocal("root"), "mladutil.py"))
+
+python:
+import sys
+from pathlib import Path
+
+from sfi import Macro
+
+root = Path(Macro.getLocal("root"))
+sys.path[:0] = [str(root), str(root / "tests")]
+
+import mladutil  # noqa: E402
+
+assert Path(mladutil.__file__).samefile(root / "mladutil.py")
+end
 
 set seed 6103
 set obs 400
 generate double x = rnormal()
-generate byte y = runiform() < invlogit(-0.3 + 0.6*x)
+generate byte y = runiform() < invlogit(-0.3 + 0.6 * x)
 generate int f = 1 + mod(_n, 5)
-generate int group = ceil(_n/5)
+generate int group = ceil(_n / 5)
 generate byte sample = mod(_n, 7) > 0
 generate byte level = mod(_n, 3)
 generate double off = 0.1 * sin(_n)
@@ -64,6 +73,7 @@ foreach vce in robust cluster {
 program define logit_ll_lf
         version 16.1
         args lnf eta
+
         quietly replace `lnf' = ln(invlogit((2 * $ML_y1 - 1) * `eta'))
 end
 
@@ -149,10 +159,11 @@ foreach id in group site {
 }
 
 * Read the scale coefficient directly in the Python likelihood.
-generate double z = 0.2 + 0.5*x + rnormal()
+generate double z = 0.2 + 0.5 * x + rnormal()
 program define review_gaussian
         version 16.1
         args lnf mu logsig
+
         quietly replace `lnf' = lnnormalden($ML_y1, `mu', exp(`logsig'))
 end
 
@@ -181,19 +192,26 @@ quietly mlad (q: = x), llfile(static_logit_ll) othervars(y) ///
         staticscalars(multiplier divisor) mlmethod(d0) exportdata
 scalar fitted_ll = e(ll)
 matrix fitted_b = e(b)
+
 python:
 import pickle
+
+from sfi import Matrix, Scalar
+
 from static_logit_ll import python_ll
+
 with open("mlad_data.pkl", "rb") as stream:
     data = pickle.load(stream)
 assert data["staticscalars"] == (7, 3)
 assert list(data["beta"][0]) == Matrix.get("fitted_b")[0]
-value = python_ll(data["beta"], data["X"], data["wt"], data["M"],
-                  *data["staticscalars"])
+value = python_ll(
+    data["beta"], data["X"], data["wt"], data["M"], *data["staticscalars"]
+)
 assert abs(float(value) - Scalar.getValue("fitted_ll")) < 1e-6
 end
+
 erase mlad_data.pkl
 cd "`root'"
 rmdir "`exportdir'"
 
-display "mlad estimation regression checks passed"
+display as text "mlad estimation regression checks passed"

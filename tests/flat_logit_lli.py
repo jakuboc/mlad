@@ -1,4 +1,5 @@
 import jax.numpy as jnp
+
 from mladutil import beta_tolist, linpred
 
 
